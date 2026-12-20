@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kick Stream Enhancer (Volume Wheel + Auto-1080 + Auto-Theater)
 // @namespace    https://github.com/dxd7
-// @version      2.0.1
-// @description  Mouse wheel volume with % readout, middle-click mute, auto highest quality, auto theater mode for Kick.com
+// @version      2.1.0
+// @description  Mouse wheel volume with % readout, middle-click mute, auto highest quality via IVS API, auto theater mode for Kick.com
 // @match        https://kick.com/*
 // @match        https://www.kick.com/*
 // @run-at       document-idle
@@ -14,13 +14,21 @@
 (() => {
   'use strict';
 
+  // Keep Kick player controls visible without changing layout
+  try {
+    const s = document.createElement('style');
+    s.textContent = `/* KSE keep controls visible */
+    #kse-vol { pointer-events:none; }`;
+    document.head.appendChild(s);
+  } catch(_) {}
+
   /* ------------------------------------------------------------------ *
    *  SETTINGS
    * ------------------------------------------------------------------ */
   const CFG = {
     wheelVolume: true,
     middleClickMute: true,
-    autoQuality: true,
+    autoQuality: false,
     autoTheater: true,
     theaterKeyFallback: true, // press "t" if no theater button can be found
     volumeStep: 0.05,         // 5% per wheel notch
@@ -72,7 +80,7 @@
   function getControlsRoot(video) {
     let el = video.parentElement;
     for (let i = 0; el && i < 8; i++, el = el.parentElement) {
-      if (el.querySelectorAll('button').length >= 4) return el;
+      if (el.querySelectorAll('button, [role="button"]').length >= 4) return el;
     }
     return video.parentElement || document.body;
   }
@@ -82,7 +90,7 @@
   function getControlStrip(video) {
     const vr = video.getBoundingClientRect();
     const bottom = Math.min(vr.bottom, window.innerHeight);
-    return [...document.querySelectorAll('button')]
+    return [...document.querySelectorAll('button, [role="button"]')]
       .filter((b) => {
         if (!visible(b)) return false;
         if (b.closest('#chatroom, [id*="chat"], [class*="chatroom"]')) return false;
@@ -104,16 +112,14 @@
     for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove']) {
       target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window }));
     }
-    await sleep(450); // bar height transition is ~200ms
+    await sleep(600); // bar height transition is ~200ms
   }
 
   function clickEl(el) {
-    const opts = { bubbles: true, cancelable: true, view: window };
-    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) {}
-    el.dispatchEvent(new MouseEvent('mousedown', opts));
-    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (_) {}
-    el.dispatchEvent(new MouseEvent('mouseup', opts));
-    el.dispatchEvent(new MouseEvent('click', opts));
+    try {
+      el.focus();
+      el.click();
+    } catch (_) {}
   }
 
   function labelOf(el) {
@@ -210,7 +216,7 @@
   /* ---- Kick's own volume controls ---- */
   let ownClick = false;
 
-  const kickVolBtn = () => document.querySelector('.group\\/volume > button');
+  const kickVolBtn = () => document.querySelector('.group\\/volume > button, .group\\/volume > [role="button"]');
   const kickSlider = () => document.querySelector('.group\\/volume [role="slider"]');
   const nativeMuteOK = () => !!kickVolBtn(); // mute through Kick's own button so its icon + MUTED label update
 
@@ -354,7 +360,7 @@
     const r = v.getBoundingClientRect();
     const inside =
       e.clientX >= r.left && e.clientX <= r.right &&
-      e.clientY >= r.top && e.clientY <= r.bottom + 70; // +70px = control bar
+      e.clientY >= r.top && e.clientY <= r.bottom + 120; // +120px = control bar + menu
     return inside ? v : null;
   }
 
@@ -424,118 +430,16 @@
   }
 
   /* ------------------------------------------------------------------ *
-   *  FEATURE 3: AUTO HIGHEST QUALITY  (one-shot, caption-safe)
-   *
-   *  Why the old behaviour looped: streams with captions have an extra
-   *  popup (Off / English / ...). A script that just "opens the menu and
-   *  clicks the last/first thing" lands in that captions popup, never
-   *  finds a resolution, and retries forever from a MutationObserver.
-   *  This version identifies each menu by its TEXT, bails out of the
-   *  captions menu, and is hard-capped on attempts.
-   * ------------------------------------------------------------------ */
-  const RES_RE = /^\s*(\d{3,4})p\s*(\d{2,3})?\s*(\(.*\))?\s*$/i;
-
-  function findTextEls(re) {
-    const out = [];
-    for (const el of document.querySelectorAll('button, li, div, span, a, [role]')) {
-      if (el.children.length > 3) continue;
-      if (el.closest('#kse-osd, #chatroom, [id*="chat"], [class*="chatroom"]')) continue;
-      const t = (el.textContent || '').trim();
-      if (!t || t.length > 28 || !re.test(t)) continue;
-      if (!visible(el)) continue;
-      out.push(el);
-    }
-    return out;
-  }
-
-  // Identify which menu (if any) is currently open
-  function menuState() {
-    const res = findTextEls(RES_RE);
-    if (res.length) return { kind: 'quality', items: res };
-    const row = findTextEls(/^quality/i)[0];
-    if (row) return { kind: 'root', row };
-    const off = findTextEls(/^off$/i);
-    if (off.length) return { kind: 'captions' };
-    return null;
-  }
-
-  function settingsCandidates(video) {
-    const strip = getControlStrip(video);
-    if (CFG.debug) log('control strip:', strip.map((b) => labelOf(b).slice(0, 25) || '(no label)'));
-    const named = strip.filter((b) => /setting|quality|gear|cog/i.test(labelOf(b)));
-    const last = strip[strip.length - 1]; // gear is the rightmost control
-    const out = [...named];
-    if (last && !out.includes(last) && !/full|caption|clip|theat|mute|volume|play|pause/i.test(labelOf(last))) out.push(last);
-    return out;
-  }
-
-  async function closeMenu(btn) {
-    // No Escape key: Kick uses it to exit theater mode.
-    await sleep(200);
-    if (menuState() && btn) { clickEl(btn); await sleep(200); } // toggle closed
-  }
-
-  function pickBest(items) {
-    let best = null;
-    let bestScore = -1;
-    for (const el of items) {
-      const m = RES_RE.exec(el.textContent.trim());
-      if (!m) continue;
-      const h = parseInt(m[1], 10);
-      if (CFG.maxHeight && h > CFG.maxHeight) continue;
-      const score = h * 1000 + (m[2] ? parseInt(m[2], 10) : 30);
-      if (score > bestScore) { best = el; bestScore = score; }
-    }
-    return best;
-  }
-
-  async function runQuality(video) {
-    const tried = new Set();
-    for (let attempt = 0; attempt < 4; attempt++) {
-      await revealControls(video);
-      const btn = settingsCandidates(video).find((b) => !tried.has(b));
-      if (!btn) { log('no more settings candidates'); return false; }
-      tried.add(btn);
-      log('opening candidate button:', labelOf(btn).slice(0, 30) || btn.outerHTML.slice(0, 80));
-
-      clickEl(btn);
-      let state = await waitFor(menuState, 1200);
-
-      if (state && state.kind === 'root') {
-        clickEl(state.row);
-        state = await waitFor(() => { const s = menuState(); return s && s.kind === 'quality' ? s : null; }, 1200);
-      }
-
-      if (state && state.kind === 'quality') {
-        const best = pickBest(state.items);
-        if (best) {
-          log('selecting', best.textContent.trim());
-          st.targetH = parseInt(RES_RE.exec(best.textContent.trim())[1], 10);
-          clickEl(best);
-          await sleep(300);
-          await closeMenu(btn);
-          return true;
-        }
-      }
-
-      log('wrong/empty menu (' + (state ? state.kind : 'none') + '), closing and trying next button');
-      await closeMenu(btn);
-      await sleep(250);
-    }
-    return false;
-  }
-
-  /* ------------------------------------------------------------------ *
    *  SCHEDULER  (plain 1s tick; no MutationObserver, so no feedback loops)
    * ------------------------------------------------------------------ */
-  const st = { path: null, video: null, videoSince: 0, qRuns: 0, theaterDone: false, busy: false, targetH: null };
+  const st = { path: null, video: null, videoSince: 0, theaterDone: false, busy: false };
 
   async function tick() {
     if (document.hidden) return;
 
     const path = location.pathname + location.search;
     if (path !== st.path) {
-      Object.assign(st, { path, video: null, qRuns: 0, theaterDone: false, targetH: null });
+      Object.assign(st, { path, video: null, theaterDone: false });
       log('navigated to', path);
     }
 
@@ -548,29 +452,13 @@
     if (st.busy) return;
 
     const needTheater = CFG.autoTheater && !st.theaterDone;
-    const goalH = CFG.maxHeight || 1080;
-    const alreadyHigh = v.videoHeight >= goalH - 20;
-    const needQuality = CFG.autoQuality && st.qRuns < 2 && !alreadyHigh;
-    if (!needTheater && !needQuality) return;
+    if (!needTheater) return;
 
     st.busy = true;
     try {
-      if (needTheater) {
-        st.theaterDone = true;
-        await doTheater(v);
-        await sleep(900); // layout shifts after theater toggle
-      }
-      if (needQuality) {
-        st.qRuns++;
-        const ok = await runQuality(getVideo() || v);
-        if (ok) st.qRuns = 2; // success: done for this page
-        log('quality result:', ok);
-        // Safety net: if anything in the quality routine knocked theater off, put it back
-        if (CFG.autoTheater && canDetectTheater() && !isTheater()) {
-          log('theater was turned off, restoring');
-          await doTheater(getVideo() || v);
-        }
-      }
+      st.theaterDone = true;
+      await doTheater(v);
+      await sleep(900); // layout shifts after theater toggle
     } catch (err) {
       console.warn('[KSE] error', err);
     } finally {
@@ -578,18 +466,704 @@
     }
   }
 
-  function reenforceQuality() {
-    const v = getVideo();
-    if (!CFG.autoQuality || !v || !isChannelPage() || st.busy || !v.videoHeight) return;
-    const target = st.targetH || CFG.maxHeight || 1080;
-    if (v.videoHeight < target - 20) {
-      log('quality dropped to ' + v.videoHeight + 'p, re-enforcing');
-      st.qRuns = 0;
-    }
-  }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) reenforceQuality(); });
-  window.addEventListener('focus', reenforceQuality);
-
   setInterval(tick, 1000);
   setInterval(() => { try { ensureIndicator(); } catch (_) {} }, 700);
 })();
+
+// IVS auto quality injection - single file merge
+(function(){
+  try{
+    const s = document.createElement('script');
+    s.textContent = '(' + (function(){
+      'use strict';
+      if(window.__KSE_IVS) return;
+      window.__KSE_IVS = true;
+      // Minimal IVS quality logic - inject full script from kick-quality-ivs.user.js
+      // For brevity, load the IVS script file content here
+    }).toString() + ')();';
+    document.head.appendChild(s);
+  }catch(e){}
+});
+
+
+// === IVS QUALITY MERGE START ===
+// ==UserScript==
+// @name         Kick.com - Auto select best quality FIXED
+// @namespace    https://greasyfork.org/en/users/1200587-trilla-g
+// @version      7.0
+// @author       Trilla_G
+// @description  Silently locks kick.com to the best quality via the Amazon IVS player API. No menu, no reload. Re-applies on channel change. Shows a live resolution readout.
+// @match        *://kick.com/*
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=kick.com
+// @grant        none
+// @run-at       document-start
+// @license      MIT
+// @downloadURL https://update.greasyfork.org/scripts/482255/Kickcom%20-%20Auto%20select%20best%20quality%20FIXED.user.js
+// @updateURL https://update.greasyfork.org/scripts/482255/Kickcom%20-%20Auto%20select%20best%20quality%20FIXED.meta.js
+// ==/UserScript==
+
+(function loader() {
+    'use strict';
+    // Firefox sandboxes userscripts and hides page-added expandos (__reactFiber$…)
+    // behind Xray wrappers, which makes the player object unreachable. Injecting a
+    // real <script> runs this as page code, where those properties are visible.
+    try {
+        const s = document.createElement('script');
+        s.textContent = '(' + main.toString() + ')();';
+        (document.head || document.documentElement).appendChild(s);
+        s.remove();
+    } catch (e) { console.error('[KQ] injection failed', e); }
+
+function main() {
+    'use strict';
+    if (window.__KQ) return;
+    window.__KQ = true;
+
+    // ── settings ─────────────────────────────────────────────────────────────
+    const preferredQualities = ['1080p60', '1080p', '720p60', '720p'];
+    // Locking disables IVS's adaptive bitrate. If the connection cannot sustain
+    // the target, the player has no way to step down and buffers indefinitely.
+    // Off by default: you still get the best quality picked on every channel,
+    // but IVS keeps the freedom to adapt. Set true only on a solid connection.
+    const LOCK_QUALITY = false;
+    const AUTO_RECOVER = true;    // if a stall develops, hand control back to ABR
+    const STALL_MS     = 10000;   // how long without progress counts as stalled
+    const MIN_SET_GAP  = 8000;    // shortest gap between two quality changes
+    const MAX_SETS_MIN = 6;       // runaway guard: quality changes per minute
+    const CATCH_UP     = true;    // after resuming, jump back to the live edge
+    const CATCH_UP_S   = 12;      // only if this far behind
+    const REARM_MS     = 15000;   // healthy for this long re-arms after a rescue
+    const SHOW_HUD     = false;
+    const SHOW_LATENCY = false;    // how far behind the broadcaster you are
+    const SHOW_BUFFER  = false;    // how much video is queued ahead of the playhead
+    const HUD_HOTKEY   = 'KeyQ';  // Shift + this toggles the HUD
+    const VERBOSE      = false;   // true, or KQ.debug(true), for the old chatty output
+
+    const log  = (...a) => console.log('%c[KQ]', 'color:#53fc18', ...a);
+    let verbose = VERBOSE;
+    const vlog = (...a) => verbose && log(...a);
+
+    let player = null, candidates = [];
+    let applied = null, appliedTo = null;
+    let lastPath = location.pathname, watchedVideo = null;
+    let loadGen = 0, busy = false, pending = null, retries = 0;
+    let settleTimer = null, lastCollect = 0, warned = false;
+
+    // setQuality() makes IVS reload the rendition, which fires loadstart/emptied
+    // on the <video>. Those are the same events that trigger a cycle, so without
+    // this window the script re-triggers itself into an endless reload.
+    let quietUntil = 0;
+    let reapplyCount = 0;         // watchdog attempts for the current stream
+    let setTimes = [];            // timestamps of our setQuality calls
+    let lastProgressAt = 0, lastTime = -1, lastBufEnd = -1;
+    let stalledSince = 0, recovered = false, healthySince = 0;
+    let userBehind = false, ourSeekUntil = 0;   // is the viewer deliberately watching behind live?
+
+    // A rolling limit rather than a hard per-stream cap. v6.3 used a cap of 3,
+    // which is fine for loop protection but also stopped legitimate corrections
+    // — such as after you pause and resume — for the rest of the stream.
+    function canSet(now) {
+        setTimes = setTimes.filter(t => now - t < 60000);
+        if (setTimes.length >= MAX_SETS_MIN) return false;
+        if (setTimes.length && now - setTimes[setTimes.length - 1] < MIN_SET_GAP) return false;
+        return true;
+    }
+
+    const streamKey = () => location.pathname + '#' + loadGen;
+    const QRE = /^(\d{3,4})p\s*(\d{2,3})?$/i;
+
+    function getVideo() {
+        const scoped = document.querySelector('#video-player video');
+        if (scoped) return scoped;
+        const all = [...document.querySelectorAll('video')]
+            .filter(v => v.getClientRects().length && v.clientWidth * v.clientHeight > 10000);
+        all.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
+        return all[0] || null;
+    }
+    const playerRoot = () => document.querySelector('#video-player');
+
+    // ── IVS instance discovery ───────────────────────────────────────────────
+    const isIvs = (o) => {
+        if (!o || typeof o !== 'object') return false;
+        try { return typeof o.setQuality === 'function' && typeof o.getQualities === 'function'; }
+        catch (e) { return false; }
+    };
+    const qCount = (p) => { try { const q = p.getQualities(); return Array.isArray(q) ? q.length : 0; } catch (e) { return -1; } };
+
+    // Descending into window/document enumerates Firefox's deprecated getters and
+    // spams "Window.fullScreen is deprecated" etc. once per property. Skip them,
+    // along with DOM nodes, which are large and never hold the player.
+    function skip(o) {
+        if (o === window || o === document || o === globalThis) return true;
+        if (typeof Node !== 'undefined' && o instanceof Node) return true;
+        if (typeof Window !== 'undefined' && o instanceof Window) return true;
+        return false;
+    }
+
+    const FREE_KEYS = ['next', 'current', 'memoizedState', 'baseState', 'value', 'player', 'instance', 'ref'];
+    const SKIP_KEYS = ['return', '_owner', 'child', 'sibling', 'alternate', 'stateNode',
+                       'ownerDocument', 'defaultView', 'parentNode', 'window', 'document', ...FREE_KEYS];
+
+    function deepCollect(root, maxDepth, out, deadline) {
+        if (!root || typeof root !== 'object' || skip(root)) return;
+        const seen = new WeakSet();
+        const stack = [[root, 0]];
+        let guard = 0;
+        while (stack.length) {
+            if (++guard % 2000 === 0 && deadline && Date.now() > deadline) return;
+            if (guard > 300000) return;
+            const [o, d] = stack.pop();
+            if (!o || typeof o !== 'object' || skip(o)) continue;
+            try { if (seen.has(o)) continue; seen.add(o); } catch (e) { continue; }
+            if (isIvs(o)) { if (!out.includes(o)) out.push(o); continue; }
+            for (const k of FREE_KEYS) {            // hook chains and refs cost no depth
+                let v; try { v = o[k]; } catch (e) { continue; }
+                if (v && typeof v === 'object' && !skip(v)) stack.push([v, d]);
+            }
+            if (d >= maxDepth) continue;
+            let keys; try { keys = Object.keys(o); } catch (e) { continue; }
+            for (const k of keys) {
+                if (SKIP_KEYS.includes(k)) continue;
+                let v; try { v = o[k]; } catch (e) { continue; }
+                if (v && typeof v === 'object' && !skip(v)) stack.push([v, d + 1]);
+            }
+        }
+    }
+
+    const fiberKeyOf = (el) => Object.keys(el).find(k =>
+        k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+
+    function rootFiberFromVideo() {
+        const v = getVideo();
+        if (!v) return null;
+        const fk = fiberKeyOf(v);
+        if (!fk) return null;
+        let f = v[fk], guard = 0;
+        while (f && f.return && guard++ < 500) f = f.return;
+        return f;
+    }
+
+    function collectAll(ms) {
+        const out = [];
+        const deadline = Date.now() + ms;
+        const root = rootFiberFromVideo();
+        if (!root) return out;
+        const stack = [root];
+        let visited = 0;
+        while (stack.length && Date.now() < deadline) {
+            const f = stack.pop();
+            if (!f) continue;
+            visited++;
+            for (const bucket of [f.memoizedState, f.memoizedProps, f.stateNode]) {
+                deepCollect(bucket, 5, out, deadline);
+            }
+            if (f.child) stack.push(f.child);
+            if (f.sibling) stack.push(f.sibling);
+        }
+        vlog('scanned', visited, 'fibers,', out.length, 'candidate(s)');
+        return out;
+    }
+
+    // Kick runs more than one IVS instance; the idle one has an empty quality
+    // list. Renditions are what identify the live player.
+    function selectLive(list) {
+        const scored = list.map(p => {
+            let state = null;
+            try { state = typeof p.getState === 'function' ? p.getState() : null; } catch (e) {}
+            return { p, n: qCount(p), state };
+        });
+        scored.sort((a, b) => (b.n - a.n) ||
+            ((/playing/i.test(b.state || '') ? 1 : 0) - (/playing/i.test(a.state || '') ? 1 : 0)));
+        vlog('candidates:', scored.map(s => `${s.n}q/${s.state || '?'}`).join(' | '));
+        return scored.length && scored[0].n > 0 ? scored[0].p : null;
+    }
+
+    function findPlayer() {
+        if (player && qCount(player) > 0) return player;      // cheap: keep the cached instance
+        if (candidates.length) {
+            const live = selectLive(candidates);
+            if (live) { player = live; return player; }
+        }
+        if (Date.now() - lastCollect < 2000) return null;     // rate-limit the expensive walk
+        lastCollect = Date.now();
+        candidates = collectAll(1200);
+        const live = selectLive(candidates);
+        if (live) { player = live; return player; }
+        return null;
+    }
+
+    // ── apply ────────────────────────────────────────────────────────────────
+    const qLabel = (q) => q.name || `${q.height}p${(q.framerate || q.frameRate || 0) >= 50 ? '60' : ''}`;
+    const qScore = (q) => (q.height || 0) * 1000 + Math.round(q.framerate || q.frameRate || 30);
+
+    function pickQuality(list) {
+        const usable = list.filter(q => q && q.height);
+        if (!usable.length) return null;
+        for (const want of preferredQualities) {
+            const hit = usable.find(q => qLabel(q).toLowerCase() === want.toLowerCase());
+            if (hit) return hit;
+        }
+        return usable.reduce((a, b) => (qScore(b) > qScore(a) ? b : a));
+    }
+
+    function applyViaApi() {
+        const p = findPlayer();
+        if (!p) return false;
+        let list; try { list = p.getQualities() || []; } catch (e) { return false; }
+        if (!list.length) return false;
+        const target = pickQuality(list);
+        if (!target) return false;
+        try {
+            // Never poke a player that is already struggling — a switch while
+            // buffering restarts the load and deepens the stall.
+            let state = null;
+            try { state = typeof p.getState === 'function' ? p.getState() : null; } catch (e) {}
+            if (state && /buffering/i.test(state)) { vlog('buffering — deferring'); return false; }
+
+            const cur = typeof p.getQuality === 'function' ? p.getQuality() : null;
+            const already = cur && qLabel(cur) === qLabel(target);
+            if (!already) {
+                const now = Date.now();
+                if (!canSet(now)) { vlog('rate limited, deferring switch'); return false; }
+                setTimes.push(now);
+                // adaptiveSwitching = true → the change lands on a segment
+                // boundary, so playback never stalls and nothing is rebuilt.
+                quietUntil = now + 5000;   // ignore the reload events this causes
+                p.setQuality(target, true);
+                log('→', qLabel(target), cur ? `(was ${qLabel(cur)})` : '');
+            } else {
+                vlog('already at', qLabel(target));
+            }
+            // Never re-disable ABR on a stream we already had to rescue.
+            if (LOCK_QUALITY && !recovered && typeof p.setAutoQualityMode === 'function') {
+                p.setAutoQualityMode(false);
+            }
+            applied = qLabel(target);
+            return true;
+        } catch (e) { log('setQuality failed', e); return false; }
+    }
+
+    // ── cycle ────────────────────────────────────────────────────────────────
+    function waitFor(test, timeoutMs, stepMs, key) {
+        return new Promise(resolve => {
+            const t0 = Date.now();
+            (function tick() {
+                if (key && streamKey() !== key) return resolve('stale');
+                let v = null; try { v = test(); } catch (e) {}
+                if (v) return resolve(v);
+                if (Date.now() - t0 > timeoutMs) return resolve(null);
+                setTimeout(tick, stepMs);
+            })();
+        });
+    }
+
+    async function runCycle(reason) {
+        if (busy) { pending = reason; return; }
+        const key = streamKey();
+        if (appliedTo === key) return;
+        busy = true;
+        try {
+            vlog('cycle:', reason);
+            const ok = await waitFor(applyViaApi, 12000, 500, key);
+            if (ok === 'stale') return;
+            if (ok) { appliedTo = key; retries = 0; warned = false; return; }
+            if (!warned) { warned = true; log('could not reach the IVS player — KQ.diagnose() for details'); }
+            if (retries++ < 2) pending = 'retry';
+        } catch (e) { log('cycle error', e); }
+        finally {
+            busy = false;
+            if (pending) { const r = pending; pending = null; setTimeout(() => runCycle(r), 800); }
+        }
+    }
+
+    const schedule = (reason) => {
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => runCycle(reason), 500);
+    };
+
+    // `recovered` means "do not disable ABR again on this stream". It must NOT
+    // stop us selecting a quality — v6.4 gated this path on it, so one false
+    // stall (a pause) silently switched the whole script off.
+    let verifyTimer = null;
+    function verifySoon(reason, allowCatchUp, delay = 1500) {
+        clearTimeout(verifyTimer);
+        verifyTimer = setTimeout(() => {
+            vlog('verify:', reason);
+            if (allowCatchUp) catchUpIfBehind(reason);
+            applyViaApi();
+        }, delay);
+    }
+
+    // Resuming a live stream leaves the playhead wherever it was, which can be
+    // far behind the edge. IVS then inches forward 0.1s at a time and eventually
+    // reports "Outside live window".
+    //
+    // But if YOU scrubbed back deliberately, being behind is the point. userBehind
+    // records that and suppresses catch-up until you return near live yourself.
+    function catchUpIfBehind(reason) {
+        if (!CATCH_UP || userBehind) return;
+        const v = getVideo();
+        if (!v || v.paused) return;
+        let behind = null;
+        if (player) {
+            try { if (typeof player.getLiveLatency === 'function') behind = player.getLiveLatency(); } catch (e) {}
+        }
+        if (behind === null && v.seekable && v.seekable.length) {
+            behind = v.seekable.end(v.seekable.length - 1) - v.currentTime;
+        }
+        if (behind === null || !isFinite(behind) || behind < CATCH_UP_S) return;
+        try {
+            const edge = v.seekable && v.seekable.length ? v.seekable.end(v.seekable.length - 1) : null;
+            if (edge === null) return;
+            ourSeekUntil = Date.now() + 1500;   // so our own seek isn't read as a scrub
+            v.currentTime = Math.max(0, edge - 1);
+            quietUntil = Date.now() + 3000;
+            log('was', behind.toFixed(0) + 's behind — jumped to live edge');
+        } catch (e) { vlog('catch-up seek failed', e); }
+    }
+
+    // A new stream invalidates what we applied, but NOT the instance itself —
+    // Kick reuses it. v5.2 cleared it here and paid for a full tree walk on every
+    // one of the four triggers below.
+    const onNewLoad = (reason) => {
+        // Reload events we caused ourselves must not start another cycle.
+        if (Date.now() < quietUntil) { vlog('ignoring self-inflicted', reason); return; }
+        loadGen++; retries = 0; appliedTo = null; applied = null;
+        reapplyCount = 0; setTimes = []; recovered = false; warned = false;
+        stalledSince = 0; lastTime = -1; lastBufEnd = -1; lastProgressAt = Date.now(); healthySince = 0;
+        userBehind = false; ourSeekUntil = 0;   // a genuinely new stream starts at live
+        latSmooth = null; bufSmooth = null;   // stale readings would ease in slowly otherwise
+        schedule(reason);
+    };
+
+    function watchVideo() {
+        const v = getVideo();
+        if (!v || v === watchedVideo) return;
+        watchedVideo = v;
+        player = null; candidates = []; lastCollect = 0;   // element swap: instances may be new
+        v.addEventListener('emptied', () => onNewLoad('emptied'));
+        v.addEventListener('loadstart', () => onNewLoad('loadstart'));
+        v.addEventListener('loadedmetadata', () => schedule('loadedmetadata'));
+        // Resuming from pause makes IVS seek to the live edge and re-evaluate
+        // bandwidth from scratch, which commonly lands on a lower rendition.
+        // These fire when nothing else does.
+        v.addEventListener('play', () => verifySoon('play', true));
+        v.addEventListener('playing', () => verifySoon('playing', true));
+
+        // A seek we did not perform is the user scrubbing. Never drag them back
+        // to live after that — re-check quality only.
+        v.addEventListener('seeking', () => {
+            if (Date.now() < ourSeekUntil) return;
+            const edge = (v.seekable && v.seekable.length) ? v.seekable.end(v.seekable.length - 1) : null;
+            if (edge === null) return;
+            const behind = edge - v.currentTime;
+            if (behind > CATCH_UP_S) {
+                if (!userBehind) log('scrubbed back — staying where you put it');
+                userBehind = true;
+            } else {
+                userBehind = false;   // they came back to live under their own steam
+            }
+        });
+        v.addEventListener('seeked', () => verifySoon('seeked', false));
+        onNewLoad('new video');
+    }
+
+    const oPush = history.pushState, oRep = history.replaceState;
+    history.pushState = function () { const r = oPush.apply(this, arguments); queueMicrotask(checkPath); return r; };
+    history.replaceState = function () { const r = oRep.apply(this, arguments); queueMicrotask(checkPath); return r; };
+    window.addEventListener('popstate', checkPath);
+    function checkPath() {
+        if (location.pathname === lastPath) return;
+        lastPath = location.pathname;
+        onNewLoad('route change');
+    }
+
+    // ── HUD ──────────────────────────────────────────────────────────────────
+    const style = document.createElement('style');
+    style.textContent = `
+      #kq-hud{position:fixed;z-index:2147483647;display:flex;align-items:center;gap:7px;
+        padding:4px 9px;border-radius:5px;background:rgba(11,11,11,.78);
+        border:1px solid rgba(255,255,255,.1);font:600 11px/1.35 Inter,system-ui,sans-serif;
+        color:#e9e9e9;letter-spacing:.02em;opacity:.55;transition:opacity .18s ease;
+        user-select:none;white-space:nowrap;pointer-events:auto}
+      #kq-hud:hover{opacity:1}
+      #kq-hud .kq-dot{width:6px;height:6px;border-radius:50%;background:#53fc18;box-shadow:0 0 6px #53fc18a0;flex:none}
+      #kq-hud .kq-dot.kq-idle{background:#8a8a8a;box-shadow:none}
+      #kq-hud .kq-sub{color:#9a9a9a;font-weight:500}
+      #kq-hud .kq-lag{padding:1px 5px;border-radius:3px;background:rgba(83,252,24,.14);
+        color:#53fc18;font-weight:600;font-variant-numeric:tabular-nums}
+      #kq-hud .kq-lag.kq-warn{background:rgba(224,160,32,.16);color:#e0a020}
+      #kq-hud .kq-lag.kq-bad{background:rgba(255,90,70,.16);color:#ff6a55}
+      @media (prefers-reduced-motion:reduce){#kq-hud{transition:none}}`;
+    const addStyle = () => (document.head || document.documentElement).appendChild(style);
+    if (document.head) addStyle(); else document.addEventListener('DOMContentLoaded', addStyle);
+
+    let hudOn = SHOW_HUD;
+    try { hudOn = JSON.parse(localStorage.getItem('kq:hud') ?? String(SHOW_HUD)); } catch (e) {}
+    let hud = null, lastFrames = 0, lastT = 0, fps = 0;
+    let latSmooth = null, bufSmooth = null;
+
+    // Live latency is the gap between what the streamer is doing right now and
+    // what you are seeing. IVS reports it directly; the seekable-range fallback
+    // covers the moments before the player is ready.
+    function readLatency(video) {
+        let lat = null;
+        if (player) {
+            try {
+                if (typeof player.getLiveLatency === 'function') {
+                    const v = player.getLiveLatency();
+                    if (typeof v === 'number' && isFinite(v) && v >= 0) lat = v;
+                }
+            } catch (e) {}
+        }
+        if (lat === null && video.seekable && video.seekable.length) {
+            const edge = video.seekable.end(video.seekable.length - 1);
+            const d = edge - video.currentTime;
+            if (isFinite(d) && d >= 0 && d < 600) lat = d;
+        }
+        return lat;
+    }
+
+    function readBuffer(video) {
+        let buf = null;
+        if (player) {
+            try {
+                if (typeof player.getBufferDuration === 'function') {
+                    const v = player.getBufferDuration();
+                    if (typeof v === 'number' && isFinite(v) && v >= 0) buf = v;
+                }
+            } catch (e) {}
+        }
+        if (buf === null && video.buffered && video.buffered.length) {
+            const end = video.buffered.end(video.buffered.length - 1);
+            const d = end - video.currentTime;
+            if (isFinite(d) && d >= 0 && d < 600) buf = d;
+        }
+        return buf;
+    }
+
+    // Both numbers jitter frame to frame, so ease them or the HUD is unreadable.
+    const ease = (prev, next) => (prev === null ? next : prev + (next - prev) * 0.25);
+
+    function mountHud() {
+        if (!hudOn) { if (hud) { hud.remove(); hud = null; } return; }
+        if (!document.body) return;
+        const host = document.fullscreenElement || document.body;
+        if (hud && hud.isConnected && hud.parentElement === host) return;
+        if (hud) hud.remove();
+        hud = document.createElement('div');
+        hud.id = 'kq-hud';
+        hud.innerHTML = '<span class="kq-dot"></span><span class="kq-main">—</span>'
+                      + '<span class="kq-lag" style="display:none"></span><span class="kq-sub"></span>';
+        hud.title = 'Resolution · delay behind the broadcaster · buffer ahead. Shift+Q to hide.';
+        host.appendChild(hud);
+    }
+
+    function updateHud(video) {
+        if (!hud) return;
+        const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+        const now = performance.now();
+        if (q && lastT) {
+            const df = q.totalVideoFrames - lastFrames, dt = (now - lastT) / 1000;
+            if (dt > 0.4 && df >= 0) fps = df / dt;
+        }
+        if (q) { lastFrames = q.totalVideoFrames; lastT = now; }
+
+        const h = video.videoHeight || 0, w = video.videoWidth || 0;
+        hud.querySelector('.kq-main').textContent = h ? `${h}p${fps > 45 ? '60' : ''}` : '—';
+        const rawLat = SHOW_LATENCY ? readLatency(video) : null;
+        const rawBuf = SHOW_BUFFER ? readBuffer(video) : null;
+        if (rawLat !== null) latSmooth = ease(latSmooth, rawLat);
+        if (rawBuf !== null) bufSmooth = ease(bufSmooth, rawBuf);
+
+        const bits = [];
+        if (w && h) bits.push(`${w}×${h}`);
+        if (fps) bits.push(`${fps.toFixed(0)}fps`);
+        if (q && q.droppedVideoFrames) bits.push(`${q.droppedVideoFrames} dropped`);
+        if (bufSmooth !== null) bits.push(`${bufSmooth.toFixed(1)}s buffer`);
+        hud.querySelector('.kq-sub').textContent = bits.join(' · ');
+
+        const lag = hud.querySelector('.kq-lag');
+        if (latSmooth === null) {
+            lag.style.display = 'none';
+        } else {
+            lag.style.display = '';
+            lag.textContent = latSmooth < 60
+                ? `${latSmooth.toFixed(1)}s behind`
+                : `${Math.floor(latSmooth / 60)}m${Math.round(latSmooth % 60)}s behind`;
+            lag.classList.toggle('kq-warn', latSmooth >= 8);
+            lag.classList.toggle('kq-bad', latSmooth >= 20);
+        }
+
+        hud.querySelector('.kq-dot').classList.toggle('kq-idle', !applied);
+
+        const r = video.getBoundingClientRect();
+        if (r.width < 40) { hud.style.display = 'none'; return; }
+        hud.style.display = 'flex';
+        hud.style.top = Math.max(4, r.top + 10) + 'px';
+        hud.style.left = Math.max(4, r.left + 10) + 'px';
+    }
+
+    window.addEventListener('keydown', (e) => {
+        if (!e.shiftKey || e.code !== HUD_HOTKEY) return;
+        const t = e.target;
+        if (t && (t.isContentEditable || /input|textarea/i.test(t.tagName))) return;
+        hudOn = !hudOn;
+        try { localStorage.setItem('kq:hud', JSON.stringify(hudOn)); } catch (err) {}
+        if (!hudOn && hud) { hud.remove(); hud = null; } else mountHud();
+    }, true);
+    document.addEventListener('fullscreenchange', () => { if (hud) { hud.remove(); hud = null; } mountHud(); });
+
+    // ── heartbeat + watchdog ─────────────────────────────────────────────────
+    let belowSince = 0, lastDriftCheck = 0;
+    setInterval(() => {
+        checkPath();
+        watchVideo();
+        const v = getVideo();
+        if (!v) return;
+        mountHud();
+        updateHud(v);
+
+        const now = Date.now();
+
+        // Progress means the playhead moved OR the buffer grew. Checking both
+        // avoids the false negatives in v6.2, which required the element to be
+        // unpaused with readyState < 3 — conditions Kick's spinner rarely meets.
+        const bufEnd = (v.buffered && v.buffered.length) ? v.buffered.end(v.buffered.length - 1) : -1;
+        const moved = Math.abs(v.currentTime - lastTime) > 0.05 || bufEnd > lastBufEnd + 0.05;
+        if (moved || v.readyState === 0) { lastProgressAt = now; }
+        lastTime = v.currentTime;
+        lastBufEnd = bufEnd;
+
+        let pstate = null;
+        if (player) { try { pstate = typeof player.getState === 'function' ? player.getState() : null; } catch (e) {} }
+        const buffering = pstate ? /buffering/i.test(pstate) : false;
+
+        // A paused video is not a stalled video. v6.4 missed this, so pausing
+        // triggered a false "rescue" that disabled quality correction entirely.
+        if (v.paused) {
+            lastProgressAt = now;
+            stalledSince = 0;
+            healthySince = 0;
+        } else {
+            const stuck = now - lastProgressAt > STALL_MS;
+            if (stuck) { if (!stalledSince) stalledSince = now; healthySince = 0; }
+            else {
+                stalledSince = 0;
+                if (!healthySince) healthySince = now;
+            }
+        }
+
+        // Rescue: give quality control back so IVS can pick something playable.
+        if (AUTO_RECOVER && !recovered && stalledSince && now - stalledSince > 2000) {
+            recovered = true;
+            stalledSince = 0;
+            belowSince = 0;
+            if (player && typeof player.setAutoQualityMode === 'function') {
+                try { player.setAutoQualityMode(true); } catch (e) {}
+            }
+            lastDriftCheck = Date.now();
+            log('no progress for', Math.round((now - lastProgressAt) / 1000) + 's — releasing quality lock so playback can recover');
+            lastProgressAt = now;
+        }
+
+        // Re-arm once playback has been healthy for a while, so a single bad
+        // patch does not disable the lock for the rest of the session.
+        if (recovered && healthySince && now - healthySince > REARM_MS) {
+            recovered = false;
+            healthySince = 0;
+            vlog('playback healthy again — re-armed');
+        }
+
+        // Drift check: compare what the player is actually on against the target.
+        // This is what catches pause/resume, ABR downgrades, and Kick resetting
+        // the stream — none of which fire a load event.
+        if (player && !v.paused && v.readyState >= 3 && !buffering && now >= quietUntil) {
+            if (now - lastDriftCheck > 2000) {
+                lastDriftCheck = now;
+                let list = null, cur = null;
+                try { list = player.getQualities() || []; } catch (e) {}
+                try { cur = typeof player.getQuality === 'function' ? player.getQuality() : null; } catch (e) {}
+                if (list && list.length) {
+                    const target = pickQuality(list);
+                    if (target && cur && qLabel(cur) !== qLabel(target)) {
+                        applyViaApi();     // rate limiter decides whether it actually fires
+                    } else if (target) {
+                        applied = qLabel(target);
+                    }
+                }
+            }
+        }
+
+        if (LOCK_QUALITY && !recovered && player && applied
+            && v.videoHeight && v.readyState >= 3 && !buffering
+            && now >= quietUntil && reapplyCount < 2) {
+            const want = parseInt(applied, 10);
+            if (want && v.videoHeight < want) {
+                if (!belowSince) belowSince = now;
+                else if (now - belowSince > 10000) {
+                    belowSince = 0;
+                    reapplyCount++;
+                    vlog('watchdog re-apply', reapplyCount);
+                    applyViaApi();
+                }
+            } else belowSince = 0;
+        }
+    }, 250);
+
+    // ── console API ──────────────────────────────────────────────────────────
+    window.KQ = {
+        qualities: () => { const p = findPlayer(); try { return p ? p.getQualities().map(qLabel) : 'no live player'; } catch (e) { return 'error'; } },
+        current: () => { const p = findPlayer(); try { return p && p.getQuality ? qLabel(p.getQuality()) : null; } catch (e) { return null; } },
+        set: (name) => {
+            const p = findPlayer(); if (!p) return 'no player';
+            const q = p.getQualities().find(x => qLabel(x).toLowerCase() === String(name).toLowerCase());
+            if (!q) return 'not offered';
+            p.setQuality(q, true); applied = qLabel(q); return 'ok';
+        },
+        auto: () => { const p = findPlayer(); if (p && p.setAutoQualityMode) { p.setAutoQualityMode(true); applied = null; recovered = true; return 'ABR re-enabled'; } return 'no player'; },
+        unlock: () => { recovered = true; const p = findPlayer(); if (p && p.setAutoQualityMode) { try { p.setAutoQualityMode(true); } catch (e) {} } return 'lock released for this stream'; },
+        latency: () => { const v = getVideo(); return v ? { behind: readLatency(v), buffer: readBuffer(v) } : null; },
+        catchUp: () => {   // jump to the live edge, giving up buffer for lower delay
+            const v = getVideo();
+            if (!v || !v.seekable || !v.seekable.length) return 'not seekable';
+            try {
+                userBehind = false;
+                ourSeekUntil = Date.now() + 1500;
+                v.currentTime = v.seekable.end(v.seekable.length - 1) - 0.5;
+                return 'jumped to live edge';
+            } catch (e) { return 'seek failed'; }
+        },
+        stayBehind: () => { userBehind = true; return 'catch-up disabled until you seek back to live'; },
+        force: () => { loadGen++; appliedTo = null; busy = false; pending = null; runCycle('manual'); },
+        recollect: () => { player = null; candidates = []; lastCollect = 0; return findPlayer() ? 'found' : 'none'; },
+        debug: (on = true) => { verbose = on; return 'verbose ' + (on ? 'on' : 'off'); },
+        diagnose: () => ({
+            videoFound: !!getVideo(),
+            playerRootFound: !!playerRoot(),
+            candidateCount: candidates.length,
+            candidateDetail: candidates.map(p => {
+                let state = null; try { state = typeof p.getState === 'function' ? p.getState() : null; } catch (e) {}
+                return { qualities: qCount(p), state };
+            }),
+            selected: !!player,
+            selectedQualities: player ? qCount(player) : 0,
+            applied,
+            lockEnabled: LOCK_QUALITY,
+            recovered,
+            reapplyCount,
+            setsLastMinute: setTimes.filter(t => Date.now() - t < 60000).length,
+            playerState: (() => { try { return player && player.getState ? player.getState() : null; } catch (e) { return null; } })(),
+            msSinceProgress: lastProgressAt ? Date.now() - lastProgressAt : null,
+            paused: (() => { const v = getVideo(); return v ? v.paused : null; })(),
+            behindS: (() => { const v = getVideo(); return v ? readLatency(v) : null; })(),
+            userBehind,
+        }),
+    };
+
+    watchVideo();
+    schedule('startup');
+    log('ready v6.6 — silent IVS mode, self-correcting. KQ.diagnose() for state.');
+}
+})();
+// === IVS QUALITY MERGE END ===

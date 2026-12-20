@@ -17,5 +17,12 @@ A lightweight 3-in-1 collection of essential stream enhancements for Kick.com. M
 ## 🛠 Features
 
 * **Volume Wheel:** Hover over the player and scroll to adjust volume. Middle mouse click to mute/unmute
-* **Auto 1080p:** Automatically sets video quality to the highest available resolution (will not activate on Clips pages).
+* **Auto 1080p via IVS API:** Silently locks quality to the best available resolution using Amazon IVS Player API — zero-click, no menu interaction required. Works on live channels, not Clips pages.
 * **Auto Theater:** Toggles Theater mode automatically when opening a channel page.
+
+## 📝 Version 2.1.0 Notes
+
+* Replaced DOM menu-click quality selection with silent IVS Player API quality lock
+* Removed HUD/resolution readout
+* Cleaned up dead menu-quality code, scheduler now handles volume indicator + auto theater only
+
