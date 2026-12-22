@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kick Stream Enhancer (Volume Wheel + Auto-1080 + Auto-Theater)
 // @namespace    https://github.com/dxd7
-// @version      2.1.0
+// @version      2.2.0
 // @description  Mouse wheel volume with % readout, middle-click mute, auto highest quality via IVS API, auto theater mode for Kick.com
 // @match        https://kick.com/*
 // @match        https://www.kick.com/*
@@ -679,7 +679,17 @@ function main() {
     }
 
     function findPlayer() {
-        if (player && qCount(player) > 0) return player;      // cheap: keep the cached instance
+        if (player && qCount(player) > 0) {
+            // A cached instance can outlive its channel: Kick sometimes builds a
+            // new IVS player for the next channel while reusing the <video>
+            // element, so the old one still lists qualities but is dead. An
+            // idle/stopped cache must not shadow the live instance.
+            let state = null;
+            try { state = typeof player.getState === 'function' ? player.getState() : null; } catch (e) {}
+            if (!state || !/idle|stopped|ended|error/i.test(state)) return player;
+            vlog('cached player dead (' + state + ') — re-collecting');
+            player = null; candidates = []; lastCollect = 0;
+        }
         if (candidates.length) {
             const live = selectLive(candidates);
             if (live) { player = live; return player; }
@@ -764,7 +774,7 @@ function main() {
         busy = true;
         try {
             vlog('cycle:', reason);
-            const ok = await waitFor(applyViaApi, 12000, 500, key);
+            const ok = await waitFor(applyViaApi, 20000, 500, key);
             if (ok === 'stale') return;
             if (ok) { appliedTo = key; retries = 0; warned = false; return; }
             if (!warned) { warned = true; log('could not reach the IVS player — KQ.diagnose() for details'); }
@@ -828,6 +838,11 @@ function main() {
     const onNewLoad = (reason) => {
         // Reload events we caused ourselves must not start another cycle.
         if (Date.now() < quietUntil) { vlog('ignoring self-inflicted', reason); return; }
+        // SPA navigation: the < video> element is often reused, so watchVideo()
+        // never sees a swap — but Kick may still have built a fresh IVS
+        // instance for the new channel. Drop the cached instance here or
+        // findPlayer() keeps polling the previous channel's dead player.
+        if (reason === 'route change') { player = null; candidates = []; lastCollect = 0; }
         loadGen++; retries = 0; appliedTo = null; applied = null;
         reapplyCount = 0; setTimes = []; recovered = false; warned = false;
         stalledSince = 0; lastTime = -1; lastBufEnd = -1; lastProgressAt = Date.now(); healthySince = 0;
@@ -1015,7 +1030,7 @@ function main() {
     document.addEventListener('fullscreenchange', () => { if (hud) { hud.remove(); hud = null; } mountHud(); });
 
     // ── heartbeat + watchdog ─────────────────────────────────────────────────
-    let belowSince = 0, lastDriftCheck = 0;
+    let belowSince = 0, lastDriftCheck = 0, lastFallbackTry = 0;
     setInterval(() => {
         checkPath();
         watchVideo();
@@ -1023,6 +1038,15 @@ function main() {
         if (!v) return;
         mountHud();
         updateHud(v);
+
+        // Safety net for SPA navigations where no event fired (reused < video>
+        // element, no loadstart): if we have no live player, keep discovering
+        // instead of waiting for a refresh. A previous cycle may have marked
+        // this key applied against a stale instance, so reset that too.
+        if (!player && Date.now() - lastFallbackTry >= 3000) {
+            lastFallbackTry = Date.now();
+            if (findPlayer()) { appliedTo = null; runCycle('heartbeat-discovery'); }
+        }
 
         const now = Date.now();
 
